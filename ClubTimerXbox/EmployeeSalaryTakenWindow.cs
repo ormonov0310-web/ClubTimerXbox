@@ -203,30 +203,13 @@ namespace ClubTimerXbox
                 : "";
 
             int? currentCash = GetCurrentActualCashBalance();
-
+            _cashLimitText.Visibility = currentCash.HasValue ? Visibility.Collapsed : Visibility.Visible;
             if (!currentCash.HasValue)
             {
                 _cashLimitText.Text =
                     "Наличка в кассе ещё не принята. Сначала завершите приёмку налички.";
                 _cashLimitText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-                return;
             }
-
-            int availableCash = GetAvailableCashForAdvance(currentCash.Value);
-            int maxAdvance = Math.Min(remaining, availableCash);
-
-            _cashLimitText.Text =
-                $"Наличные для аванса: " +
-                $"{EmployeeCashPrivacyService.GetAvailableCashBand(currentCash.Value, CashReserveAmount)}\n" +
-                (maxAdvance >= remaining && remaining > 0
-                    ? "Можно получить всю доступную сумму."
-                    : maxAdvance > 0
-                        ? "Сейчас доступна частичная выдача."
-                        : "Сейчас аванс наличными недоступен.");
-
-            _cashLimitText.Foreground = maxAdvance > 0
-                ? new SolidColorBrush(Color.FromRgb(203, 213, 225))
-                : new SolidColorBrush(Color.FromRgb(248, 113, 113));
         }
 
         private int GetRemainingAmount()

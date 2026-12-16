@@ -131,11 +131,19 @@ if (args.Contains("--sync-background-performance", StringComparer.OrdinalIgnoreC
     return;
 }
 
+if (args.Contains("--monthly-delivery", StringComparer.OrdinalIgnoreCase))
+{
+    FirebaseMonthlyDeliveryTests.Run().GetAwaiter().GetResult();
+    return;
+}
+
 if (args.Contains("--sync-background", StringComparer.OrdinalIgnoreCase))
 {
     DetachedEmployeeJournalTests.Run();
     BackgroundSnapshotTests.Run();
     new FirebaseSnapshotDeliveryTests().Run();
+    FirebaseSnapshotLayoutTests.Run();
+    FirebaseMonthlyDeliveryTests.Run().GetAwaiter().GetResult();
     SnapshotPipelinePerformanceTests.RunHeadless();
     return;
 }
@@ -229,6 +237,13 @@ if (args.Contains("--portions", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+if (args.Contains("--staff-cash", StringComparer.OrdinalIgnoreCase))
+{
+    StaffCashPrivacyTests.Run();
+    CashReportPerformanceTests.Run();
+    return;
+}
+
 if (args.Contains("--cash", StringComparer.OrdinalIgnoreCase))
 {
     new CashConstitutionTestSuite().Run();
@@ -260,6 +275,8 @@ new OverNormPortionTests().Run();
 new EmployeeDebtTestSuite().Run();
 new EmployeePayoutHistoryTests().Run();
 new FirebaseSnapshotDeliveryTests().Run();
+FirebaseSnapshotLayoutTests.Run();
+FirebaseMonthlyDeliveryTests.Run().GetAwaiter().GetResult();
 new ClubLoanTests().Run();
 StockPurchaseSplitTests.Run();
 StockAcceptanceOrderTests.Run();
@@ -274,6 +291,7 @@ TariffRefundTests.Run();
 DeferredCheckoutReminderTests.Run();
 NumericInputTests.Run();
 CashReportPerformanceTests.Run();
+StaffCashPrivacyTests.Run();
 EmployeeJournalPerformanceTests.Run();
 SalaryAccrualTests.Run();
 PortionReadBatchTests.Run();

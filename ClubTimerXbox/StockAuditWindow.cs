@@ -462,8 +462,7 @@ namespace ClubTimerXbox
 
             _contentPanel.Children.Add(new TextBlock
             {
-                Text =
-                    "Ожидаемую сумму до ввода не показываем. Сначала нужно честно посчитать деньги в кассе.",
+                Text = "Введите сумму, которую вы пересчитали в кассе.",
                 Foreground = new SolidColorBrush(Color.FromRgb(170, 180, 195)),
                 FontSize = 15,
                 TextWrapping = TextWrapping.Wrap,
@@ -483,8 +482,7 @@ namespace ClubTimerXbox
             {
                 _contentPanel.Children.Add(CreateInfoCard(
                     "Требуется повторный пересчёт",
-                    "Пересчитайте всю наличку и введите сумму заново. " +
-                    "Первая сумма не была записана в кассу или разбор.",
+                    EmployeeCashPrivacyService.RecountMessage,
                     Color.FromRgb(92, 67, 24)
                 ));
             }
@@ -906,9 +904,7 @@ namespace ClubTimerXbox
                     {
                         CashRecountDecision.Locked =>
                             "Приёмка налички пока недоступна. Продолжайте пересчёт кассы.",
-                        _ =>
-                            "В сумме налички обнаружена возможная ошибка.\n\n" +
-                            "Пересчитайте всю наличку и введите сумму ещё раз."
+                        _ => EmployeeCashPrivacyService.RecountMessage
                     },
                     "Повторный пересчёт налички",
                     MessageBoxButton.OK,
@@ -950,12 +946,9 @@ namespace ClubTimerXbox
                 ShiftAcceptanceService.AcceptCash();
                 PushCashFactToOwner();
 
-                int recheckDifference = actualCash - _expectedCashAmount;
                 MessageBox.Show(
                     "Наличка повторно проверена.\n\n" +
-                    $"Передача остаётся: {responsible} → {checkedBy}\n" +
-                    $"{EmployeeCashPrivacyService.GetAcceptanceResult(recheckDifference)}.\n\n" +
-                    "Второй штраф и вторая карточка не созданы.",
+                    $"Передача остаётся: {responsible} → {checkedBy}",
                     "Повторная проверка налички"
                 );
 
@@ -968,8 +961,7 @@ namespace ClubTimerXbox
                 ShiftAcceptanceService.AcceptCash();
                 PushCashFactToOwner();
                 MessageBox.Show(
-                    "Наличка по этой передаче смены уже была принята ранее.\n\n" +
-                    "Повторная запись и повторный штраф не созданы.",
+                    "Наличка по этой передаче смены уже была принята ранее.",
                     "Приёмка смены",
                     MessageBoxButton.OK,
                     MessageBoxImage.Information
@@ -1019,13 +1011,9 @@ namespace ClubTimerXbox
             CashAcceptancePostingService.FinalizeSupersededBy(acceptedItem);
             PushCashFactToOwner();
 
-            string message =
-                "Наличка принята.\n\n" +
-                $"Передача: {responsible} → {checkedBy}\n" +
-                $"{EmployeeCashPrivacyService.GetAcceptanceResult(difference)}.\n\n" +
-                "Подробности отправлены владельцу.";
-
-            MessageBox.Show(message, "Приёмка налички");
+            MessageBox.Show(
+                $"Наличка принята.\n\nПередача: {responsible} → {checkedBy}",
+                "Приёмка налички");
 
             FinishOrRefreshAfterPartAccepted();
         }

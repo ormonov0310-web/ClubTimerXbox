@@ -27,6 +27,19 @@ internal static class CashReportPerformanceTests
             Equal(JsonSerializer.Serialize(original.Summary), JsonSerializer.Serialize(summary));
         }
 
+        foreach (var period in Enum.GetValues<CashReportPeriodMode>())
+        {
+            var lookup = CashReportService.CreateSessionLookup(() => sessions);
+            var games = Filter(CashReportSection.Games, period);
+            var products = Filter(CashReportSection.ProductsAndServices, period);
+            var revenue = CashReportService.BuildStaffRevenue(games, payments, lookup);
+            Equal(CashReportService.BuildReport(games, payments, lookup).Summary.TotalAmount, revenue.Games);
+            Equal(CashReportService.BuildReport(products, payments, lookup).Summary.TotalAmount,
+                revenue.ProductsAndServices);
+            Equal(CashReportService.BuildPaymentSummary(games, payments, lookup, includeAllRevenue: true)
+                .TotalAmount, revenue.Total);
+        }
+
         for (int day = 0; day < 6; day++)
         {
             var games = Filter(CashReportSection.Games);

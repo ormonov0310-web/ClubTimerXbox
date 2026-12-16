@@ -709,6 +709,22 @@ namespace ClubTimerXbox.Services
                 : "Из возвращённых долгов — " + string.Join("; ", portions);
         }
 
+        internal static string[] ReportMonthKeys()
+        {
+            lock (Gate)
+            {
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var item in State.Events)
+                {
+                    if (item.CreatedAt.Year >= 2000)
+                        keys.Add(BusinessCalendarService.GetBusinessDate(item.CreatedAt).ToString("yyyy-MM"));
+                    if (!string.IsNullOrEmpty(item.SalarySourceMonthKey))
+                        keys.Add(item.SalarySourceMonthKey);
+                }
+                return keys.ToArray();
+            }
+        }
+
         public static int GetWithdrawalOperationAmount(string operationId)
         {
             lock (Gate)

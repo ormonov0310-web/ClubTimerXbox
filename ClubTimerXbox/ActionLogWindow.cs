@@ -131,7 +131,7 @@ namespace ClubTimerXbox
 
             var infoText = new TextBlock
             {
-                Text = "Журнал показывает простые записи: смены сотрудников, действия с товарами/услугами, историю приёмок и потери сотрудников. Денежные итоги смотрим в разделе “Касса” на главном экране.",
+                Text = "Смены, товары и услуги, приёмки и потери сотрудников.",
                 Foreground = new SolidColorBrush(Color.FromRgb(170, 180, 195)),
                 FontSize = 14,
                 TextWrapping = TextWrapping.Wrap,
@@ -575,8 +575,7 @@ namespace ClubTimerXbox
 
                     string subtitle =
                         $"{item.Name} × {item.Quantity} = {item.TotalAmount} сом\n" +
-                        $"Админ: {payment.EmployeeName}\n" +
-                        $"Оплата: {BuildPaymentText(payment)}";
+                        $"Админ: {payment.EmployeeName}";
 
                     if (!string.IsNullOrWhiteSpace(payment.PlaceName))
                         subtitle += $"\nОформлено на {payment.PlaceName}";
@@ -652,17 +651,6 @@ namespace ClubTimerXbox
                    item.Category == "Товары и услуги";
         }
 
-        private string BuildPaymentText(PaymentRecord payment)
-        {
-            if (payment.CashAmount > 0 && payment.MBankAmount <= 0)
-                return $"Наличные {payment.CashAmount} сом";
-
-            if (payment.MBankAmount > 0 && payment.CashAmount <= 0)
-                return $"М Банк {payment.MBankAmount} сом";
-
-            return $"Наличные {payment.CashAmount} сом, М Банк {payment.MBankAmount} сом";
-        }
-
         private void RenderAcceptanceItems()
         {
             if (_auditSubSection == AuditSubSection.Cash)
@@ -728,7 +716,7 @@ namespace ClubTimerXbox
             _countText.Text = $"Записей: {items.Count}";
         }
 
-        private Border CreateCashAcceptanceCard(CashAcceptanceItem item)
+        internal static Border CreateCashAcceptanceCard(CashAcceptanceItem item)
         {
             var panel = new StackPanel();
 
@@ -749,22 +737,6 @@ namespace ClubTimerXbox
             {
                 panel.Children.Add(CreateInfoAccentText(
                     "Ожидается завершение срока исправления. В кассовый разбор ещё не проведено."));
-            }
-
-            if (item.Difference < 0)
-            {
-                panel.Children.Add(CreateAccentText(
-                    "Есть недостача наличных",
-                    true
-                ));
-            }
-            else if (item.Difference > 0)
-            {
-                panel.Children.Add(CreateInfoAccentText("Есть излишек наличных"));
-            }
-            else
-            {
-                panel.Children.Add(CreateGoodAccentText("Расхождений нет"));
             }
 
             return CreateCard(panel, Color.FromRgb(24, 32, 43));
@@ -1012,11 +984,15 @@ namespace ClubTimerXbox
                 $"Тип: {item.LossType}\n" +
                 $"Статус: {status}";
 
-            if (!string.IsNullOrWhiteSpace(item.Description))
-                text += $"\n\n{item.Description}";
+            if (!EmployeeCashPrivacyService.IsCashDiscrepancy(
+                    $"{item.LossType} {item.Title}", $"{item.Description} {item.Note}"))
+            {
+                if (!string.IsNullOrWhiteSpace(item.Description))
+                    text += $"\n\n{item.Description}";
 
-            if (!string.IsNullOrWhiteSpace(item.Note))
-                text += $"\n\nПримечание: {item.Note}";
+                if (!string.IsNullOrWhiteSpace(item.Note))
+                    text += $"\n\nПримечание: {item.Note}";
+            }
 
             panel.Children.Add(CreateMutedText(text));
 
@@ -1082,7 +1058,7 @@ namespace ClubTimerXbox
             return CreateCard(root, Color.FromRgb(24, 32, 43));
         }
 
-        private TextBlock CreateTitleText(string text)
+        private static TextBlock CreateTitleText(string text)
         {
             return new TextBlock
             {
@@ -1094,7 +1070,7 @@ namespace ClubTimerXbox
             };
         }
 
-        private TextBlock CreateMutedText(string text)
+        private static TextBlock CreateMutedText(string text)
         {
             return new TextBlock
             {
@@ -1127,7 +1103,7 @@ namespace ClubTimerXbox
             return CreateAccentText(text, false);
         }
 
-        private TextBlock CreateInfoAccentText(string text)
+        private static TextBlock CreateInfoAccentText(string text)
         {
             return new TextBlock
             {
@@ -1140,7 +1116,7 @@ namespace ClubTimerXbox
             };
         }
 
-        private Border CreateCard(UIElement child, Color backgroundColor)
+        private static Border CreateCard(UIElement child, Color backgroundColor)
         {
             return new Border
             {

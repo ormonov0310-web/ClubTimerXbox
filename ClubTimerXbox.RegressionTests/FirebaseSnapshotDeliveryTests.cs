@@ -19,11 +19,21 @@ internal sealed class FirebaseSnapshotDeliveryTests
         try
         {
             var delivery = new FirebaseSnapshotDelivery(Path.Combine(folder, "delivery.json"));
-            var source = new JsonObject { ["cash"] = new JsonObject { ["actualCashlessBalanceMonth"] = 34478 } };
-            int writes = 0, bytes = 0;
-            Task Send(JsonObject patch)
+            var source = JsonNode.Parse("""
+                {"cash":{"actualCashlessBalanceMonth":34478},"autoSalary":{"monthKey":"2026-12"},
+                "reportsByMonth":{"2026-12":{"monthKey":"2026-12","cash":{"actualCashlessBalanceMonth":34478}}}}
+                """)!.AsObject();
+            int writes = 0, bytes = 0, archives = 0;
+            var plan = new FirebaseSnapshotDelivery.MonthlyPlan("2026-12", new(1, 1, 1, new DateTime(2026,12,16)),
+                ["2026-11"], key =>
+                {
+                    archives++;
+                    return Task.FromResult(new FirebaseSnapshotDelivery.CapturedSnapshot(
+                        new JsonObject { ["monthKey"] = key, ["cash"] = new JsonObject { ["balance"] = 300 } }));
+                });
+            Task Send(FirebaseSnapshotDelivery.PreparedPatch patch)
             {
-                writes++; bytes += System.Text.Encoding.UTF8.GetByteCount(patch.ToJsonString());
+                writes++; bytes += patch.Utf8.Length;
                 return Task.CompletedTask;
             }
             var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -33,11 +43,13 @@ internal sealed class FirebaseSnapshotDeliveryTests
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 source["updatedAtUnixMs"] = now;
                 delivery.Request("club_2:pc", now, true);
-                delivery.PublishAsync(() => (JsonObject)source.DeepClone(), Send, now).GetAwaiter().GetResult();
+                Check(delivery.PublishCapturedAsync(() => new FirebaseSnapshotDelivery.CapturedSnapshot(
+                    (JsonObject)source.DeepClone(), Months: plan), Send, now).GetAwaiter().GetResult(),
+                    "idle publish");
                 System.Threading.Thread.Sleep(1000);
             } while (clock.Elapsed < TimeSpan.FromSeconds(300));
-            Check(writes == 1, "real 5-minute mock idle has no redundant writes");
-            Console.WriteLine($"Idle elapsed={clock.Elapsed.TotalSeconds:F1}s writes={writes} bytes={bytes}; redundant writes=0.");
+            Check(writes == 2 && archives == 1, "real 5-minute mock idle has no redundant writes or archive captures");
+            Console.WriteLine($"Idle elapsed={clock.Elapsed.TotalSeconds:F1}s writes={writes} bytes={bytes}; archive builds={archives}; redundant writes=0.");
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
@@ -90,6 +102,11 @@ internal sealed class FirebaseSnapshotDeliveryTests
             string diagnostic = File.ReadAllText(path);
             Check(diagnostic.Contains("timeout") && !diagnostic.Contains("34500"),
                 "diagnostic saves category, not financial payload or tokens");
+            var checkpoint = JsonNode.Parse(diagnostic)!.AsObject();
+            var profile = checkpoint["PayloadSectionBytes"]!.AsObject();
+            Check(profile["cash"]!.GetValue<int>() > 0 &&
+                profile.Sum(field => field.Value!.GetValue<int>()) == checkpoint["PayloadBytes"]!.GetValue<int>(),
+                "a failed attempt persists exact section bytes without saving the patch");
             var restarted = new FirebaseSnapshotDelivery(path);
             Check(restarted.Pending, "pending survives restart");
             Check(await restarted.PublishAsync(() => source, Send, now + 200000), "restart automatically resumes");

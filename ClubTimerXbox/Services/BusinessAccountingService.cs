@@ -224,6 +224,13 @@ namespace ClubTimerXbox.Services
             }
         }
 
+        internal static string[] ClosedPayrollMonthKeys()
+        {
+            lock (Gate)
+                return State.Months.Values.Where(month => month.IsClosed && month.Payroll.Count > 0)
+                    .Select(month => month.MonthKey).ToArray();
+        }
+
         public static bool IsMonthClosed(string monthKey)
         {
             lock (Gate)

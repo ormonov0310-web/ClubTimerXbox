@@ -1133,6 +1133,7 @@ namespace ClubTimerXbox
                 string title = difference == 0
                     ? $"100% за {branch}"
                     : $"{differenceText} за {branch}";
+                var ratingText = EmployeeCashPrivacyService.GetRatingText(item);
 
                 var panel = new StackPanel
                 {
@@ -1140,17 +1141,14 @@ namespace ClubTimerXbox
                     {
                         CreateBigLine(title),
                         CreateLine($"Рейтинг установлен на {item.TargetPercent}%"),
-                        CreateLine($"Причина: {GetRatingReason(item)}"),
+                        CreateLine($"Причина: {ratingText.Reason}"),
                         CreateLine($"Дата события: {item.EffectiveFrom:dd.MM.yyyy HH:mm}"),
                         CreateLine($"Срок изменения: {FormatRatingDuration(item)}")
                     }
                 };
 
-                if (!string.IsNullOrWhiteSpace(item.Description) &&
-                    !item.Description.Equals(item.Title, StringComparison.OrdinalIgnoreCase))
-                {
-                    panel.Children.Add(CreateDescription(item.Description));
-                }
+                if (!string.IsNullOrWhiteSpace(ratingText.Details))
+                    panel.Children.Add(CreateDescription(ratingText.Details));
 
                 panel.Children.Add(isActive
                     ? CreateRatingStatusLine(
@@ -1179,13 +1177,6 @@ namespace ClubTimerXbox
             if (duration.TotalHours < 24)
                 return $"{Math.Max(1, (int)Math.Round(duration.TotalHours))} ч";
             return FormatDayCount(Math.Max(1, (int)Math.Round(duration.TotalDays)));
-        }
-
-        private static string GetRatingReason(EmployeeRatingEvent item)
-        {
-            return string.IsNullOrWhiteSpace(item.Title)
-                ? "Причина не указана"
-                : item.Title.Trim();
         }
 
         private static string GetRatingEventStatus(EmployeeRatingEvent item)
@@ -1849,50 +1840,17 @@ namespace ClubTimerXbox
         private void RenderLossesSection()
         {
             var losses = EmployeeStatsService.GetShortagesForMonth(_employeeName, _monthStart);
-            if (RenderCleanLossCards(losses))
-                return;
-
             if (losses.Count == 0)
             {
                 _contentPanel.Children.Add(CreateMutedText("Штрафов и потерь за выбранный месяц нет."));
                 return;
-            }
-
-            foreach (var item in losses)
-            {
-                string status = item.IsPaid ? "Оплачено" : "Не оплачено / к удержанию";
-
-                _contentPanel.Children.Add(CreateCard(new StackPanel
-                {
-                    Children =
-                    {
-                        CreateBigLine($"{item.CreatedAt:dd.MM.yyyy HH:mm} - {item.Amount} сом"),
-                        CreateLine(item.Title),
-                        CreateLine($"Тип: {item.LossType}"),
-                        CreateLine($"Статус: {status}"),
-                        CreateLine($"Проверил: {item.CheckedByEmployeeName}"),
-                        item.PaidAt != null
-                            ? CreateLine($"Оплачено: {item.PaidAt.Value:dd.MM.yyyy HH:mm}")
-                            : CreateLine(""),
-                        CreateDescription(item.Description)
-                    }
-                }));
-            }
-        }
-
-        private bool RenderCleanLossCards(List<EmployeeShortageInfo> losses)
-        {
-            if (losses.Count == 0)
-            {
-                _contentPanel.Children.Add(CreateMutedText("Штрафов и потерь за выбранный месяц нет."));
-                return true;
             }
 
             foreach (var item in losses)
             {
                 string status = item.IsPaid ? "Оплачено" : "К удержанию из зарплаты";
 
-                _contentPanel.Children.Add(CreateCard(new StackPanel
+                var panel = new StackPanel
                 {
                     Children =
                     {
@@ -1900,16 +1858,17 @@ namespace ClubTimerXbox
                         CreateLine(item.Title),
                         CreateLine($"Тип: {item.LossType}"),
                         CreateLine($"Статус: {status}"),
-                        CreateLine($"Проверил: {item.CheckedByEmployeeName}"),
-                        item.PaidAt != null
-                            ? CreateLine($"Оплачено: {item.PaidAt.Value:dd.MM.yyyy HH:mm}")
-                            : CreateLine(""),
-                        CreateDescription(item.Description)
+                        CreateLine($"Проверил: {item.CheckedByEmployeeName}")
                     }
-                }));
+                };
+                if (item.PaidAt != null)
+                    panel.Children.Add(CreateLine($"Оплачено: {item.PaidAt.Value:dd.MM.yyyy HH:mm}"));
+                if (!string.IsNullOrWhiteSpace(item.Description) &&
+                    !EmployeeCashPrivacyService.IsCashDiscrepancy(
+                        $"{item.LossType} {item.Title}", item.Description))
+                    panel.Children.Add(CreateDescription(item.Description));
+                _contentPanel.Children.Add(CreateCard(panel));
             }
-
-            return true;
         }
 
         private string GetMonthTitle(DateTime month)

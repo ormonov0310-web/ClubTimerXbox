@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using ClubTimerXbox.Models;
 
@@ -180,15 +181,19 @@ namespace ClubTimerXbox.Services
         private static int CalculateCashBalanceAfterCheckpoint(
             int checkpointAmount,
             DateTime checkpointTime,
-            DateTime toExclusive)
+            DateTime toExclusive) =>
+            CashFromCheckpoint(checkpointAmount, checkpointTime, toExclusive, PaymentService.Records, CashService.Records);
+
+        internal static int CashFromCheckpoint(int checkpointAmount, DateTime checkpointTime, DateTime toExclusive,
+            IReadOnlyList<PaymentRecord> payments, IReadOnlyList<CashRecord> records)
         {
-            int incomeAfterCheckpoint = PaymentService.Records
+            int incomeAfterCheckpoint = payments
                 .Where(record =>
                     record.CreatedAt > checkpointTime &&
                     record.CreatedAt < toExclusive)
                 .Sum(record => record.CashAmount);
 
-            int expensesAfterCheckpoint = CashService.Records
+            int expensesAfterCheckpoint = records
                 .Where(record =>
                     record.CreatedAt > checkpointTime &&
                     record.CreatedAt < toExclusive &&
@@ -197,7 +202,7 @@ namespace ClubTimerXbox.Services
                 .Sum(record => record.Amount);
 
             return Math.Max(0, checkpointAmount + incomeAfterCheckpoint - expensesAfterCheckpoint -
-                ClubLoanCashPolicy.NetOut(CashService.Records, "Наличные", checkpointTime, toExclusive));
+                ClubLoanCashPolicy.NetOut(records, "Наличные", checkpointTime, toExclusive));
         }
 
         private static int CalculateContinuousExpectedCashBalance(DateTime toExclusive)
@@ -287,15 +292,19 @@ namespace ClubTimerXbox.Services
             int checkpointAmount,
             DateTime checkpointTime,
             DateTime fromInclusive,
-            DateTime toExclusive)
+            DateTime toExclusive) =>
+            BankFromCheckpoint(checkpointAmount, checkpointTime, toExclusive, PaymentService.Records, CashService.Records);
+
+        internal static int BankFromCheckpoint(int checkpointAmount, DateTime checkpointTime, DateTime toExclusive,
+            IReadOnlyList<PaymentRecord> payments, IReadOnlyList<CashRecord> records)
         {
-            int incomeAfterCheckpoint = PaymentService.Records
+            int incomeAfterCheckpoint = payments
                 .Where(record =>
                     record.CreatedAt > checkpointTime &&
                     record.CreatedAt < toExclusive)
                 .Sum(record => record.MBankAmount);
 
-            int expensesAfterCheckpoint = CashService.Records
+            int expensesAfterCheckpoint = records
                 .Where(record =>
                     record.CreatedAt > checkpointTime &&
                     record.CreatedAt < toExclusive &&
@@ -304,7 +313,7 @@ namespace ClubTimerXbox.Services
                 .Sum(record => record.Amount);
 
             return Math.Max(0, checkpointAmount + incomeAfterCheckpoint - expensesAfterCheckpoint -
-                ClubLoanCashPolicy.NetOut(CashService.Records, "Безнал", checkpointTime, toExclusive));
+                ClubLoanCashPolicy.NetOut(records, "Безнал", checkpointTime, toExclusive));
         }
 
         private static int CalculateCashlessBalanceFromMonthStart(

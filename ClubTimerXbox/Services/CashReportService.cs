@@ -6,6 +6,11 @@ using ClubTimerXbox.Models;
 
 namespace ClubTimerXbox.Services
 {
+    internal sealed record StaffRevenue(string Period, int Games, int ProductsAndServices)
+    {
+        public int Total => checked(Games + ProductsAndServices);
+    }
+
     public static class CashReportService
     {
         private class AllocatedReportLine
@@ -104,6 +109,30 @@ namespace ClubTimerXbox.Services
                 }
             }
             return result;
+        }
+
+        internal static StaffRevenue BuildStaffRevenue(CashReportFilter filter) =>
+            BuildStaffRevenue(filter, PaymentService.Records,
+                CreateSessionLookup(() => ActionLogService.GetAllGameSessions()));
+
+        internal static StaffRevenue BuildStaffRevenue(CashReportFilter filter,
+            IReadOnlyList<PaymentRecord> payments, Func<Guid, GameSessionLogItem?> findSession)
+        {
+            var range = GetDateRange(filter);
+            int games = 0;
+            int products = 0;
+            // Use each allocated line's business date, including legacy sales attached to a session.
+            foreach (var payment in payments)
+            foreach (var line in BuildAllocatedLines(payment, findSession))
+            {
+                if (line.CreatedAt < range.FromInclusive || line.CreatedAt >= range.ToExclusive)
+                    continue;
+                if (IsLineInSection(line, CashReportSection.Games))
+                    games = checked(games + line.TotalAmount);
+                else if (IsLineInSection(line, CashReportSection.ProductsAndServices))
+                    products = checked(products + line.TotalAmount);
+            }
+            return new StaffRevenue(range.Title, games, products);
         }
 
         public static int GetDayRevenueTotal(DateTime businessDate) => BuildPaymentSummary(

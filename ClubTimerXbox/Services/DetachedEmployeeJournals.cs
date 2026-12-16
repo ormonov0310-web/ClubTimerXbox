@@ -38,6 +38,18 @@ internal sealed class DetachedEmployeeJournals
         });
     }
 
+    internal FirebaseSnapshotDelivery.CapturedSnapshot FreezeOwnedMonth(object payload, string key, GameSource source)
+    {
+        var seeds = _seeds.ToArray();
+        return new(new JsonObject(), BuildDocument: token =>
+        {
+            token.ThrowIfCancellationRequested();
+            var report = (JsonObject)JsonSerializer.SerializeToNode(payload)!;
+            FillEmployees(report["employees"], key, CompleteRows(source, token, seeds));
+            return report;
+        });
+    }
+
     internal DetachedEmployeeJournals() { }
 
     internal DetachedEmployeeJournals(
@@ -51,12 +63,7 @@ internal sealed class DetachedEmployeeJournals
         var seeds = _seeds.ToArray();
         return new FirebaseSnapshotDelivery.CapturedSnapshot(document, token =>
         {
-            var rows = new Dictionary<(string, DateTime), List<EmployeeJournalInfo>>();
-            foreach (var (key, seed) in seeds)
-            {
-                token.ThrowIfCancellationRequested();
-                rows.Add(key, BuildJournal(key.Employee, key.Month, seed, source));
-            }
+            var rows = CompleteRows(source, token, seeds);
             FillEmployees(document["employees"], document["autoSalary"]?["monthKey"]?.GetValue<string>(), rows);
             if (document["reportsByMonth"] is JsonObject reports)
                 foreach (var (month, report) in reports)
@@ -65,6 +72,19 @@ internal sealed class DetachedEmployeeJournals
                     FillEmployees(report?["employees"], month, rows);
                 }
         });
+    }
+
+    private static Dictionary<(string, DateTime), List<EmployeeJournalInfo>> CompleteRows(GameSource source,
+        CancellationToken token,
+        IEnumerable<KeyValuePair<(string Employee, DateTime Month), EmployeeStatsService.JournalSeed>> seeds)
+    {
+        var rows = new Dictionary<(string, DateTime), List<EmployeeJournalInfo>>();
+        foreach (var (key, seed) in seeds)
+        {
+            token.ThrowIfCancellationRequested();
+            rows.Add(key, BuildJournal(key.Employee, key.Month, seed, source));
+        }
+        return rows;
     }
 
     internal sealed record GameSource(GameSessionLogItem[] Sessions, IReadOnlySet<Guid> PaymentAttributedIds);

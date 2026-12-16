@@ -91,6 +91,10 @@ internal static class DetachedEmployeeJournalTests
         Equal(123, document["cash"]!["amount"]!.GetValue<int>(), "worker leaves finances alone");
         var alice = document["employees"]![0]!;
         var history = document["reportsByMonth"]!["2026-10"]!["employees"]![0]!;
+        var standalone = new DetachedEmployeeJournals(seeds).FreezeOwnedMonth(
+            new { monthKey = "2026-10", employees = new[] { new { name = "Alice" } } }, "2026-10", source);
+        var archive = Task.Run(() => standalone.BuildDocument!(CancellationToken.None)).GetAwaiter().GetResult();
+        Equal(true, JsonNode.DeepEquals(history, archive["employees"]![0]), "independent month has the same journal");
         Equal(alice["journal"]!.ToJsonString(), history["journal"]!.ToJsonString(), "current/history same captured rows");
         var expectedRows = DetachedEmployeeJournals.BuildJournal("Alice", Month, seed, source);
         Equal(expectedRows.Count, alice["journal"]!.AsArray().Count, "all captured rows filled");

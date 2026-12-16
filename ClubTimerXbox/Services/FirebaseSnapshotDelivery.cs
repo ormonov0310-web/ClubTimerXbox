@@ -19,6 +19,8 @@ internal sealed class FirebaseSnapshotDelivery
     private readonly object _gate = new();
     private readonly SemaphoreSlim _publishGate = new(1, 1);
     private JsonObject? _published;
+    private HistoryVersion? _scannedHistory;
+    private const string RejectedHistory = "history_http_400";
     private long _generation;
     private long _scopeEpoch;
     private State _state;
@@ -34,7 +36,15 @@ internal sealed class FirebaseSnapshotDelivery
         public long LastAttemptAt { get; set; }
         public long LastSuccessAt { get; set; }
         public long Revision { get; set; }
+        public long ReservedRevision { get; set; }
+        public Dictionary<string, string> MonthDigests { get; set; } = new();
+        public Dictionary<string, string> RejectedMonthDigests { get; set; } = new();
+        public string CurrentMonth { get; set; } = "";
+        public string RolloverMonth { get; set; } = "";
+        public string SendingMonth { get; set; } = "";
+        public bool HistoryPending { get; set; }
         public int PayloadBytes { get; set; }
+        public Dictionary<string, int> PayloadSectionBytes { get; set; } = new();
         public string ErrorKind { get; set; } = "";
         public double BuildMilliseconds { get; set; }
         public double CaptureWorkflowMilliseconds { get; set; }
@@ -61,13 +71,19 @@ internal sealed class FirebaseSnapshotDelivery
     internal sealed record BuildProfile(long AtUnixMs, double Milliseconds, bool? OnUiThread,
         Dictionary<string, SnapshotBuildMeasurements.Stage> Stages);
 
-    internal sealed record PreparedPatch(JsonObject Patch, byte[] Utf8, long Revision, int ThreadId)
+    internal sealed record PreparedPatch(JsonObject Patch, byte[] Utf8, long Revision, int ThreadId,
+        Dictionary<string, int> SectionBytes)
     {
         public bool HasChanges => Patch.Count > 0;
     }
 
+    internal sealed record HistoryVersion(long Finance, long Payments, long Sessions, DateTime BusinessDay);
+    internal sealed record MonthlyPlan(string CurrentKey, HistoryVersion Version,
+        IReadOnlyList<string> HistoryKeys, Func<string, Task<CapturedSnapshot>>? CaptureMonth);
+
     internal sealed record CapturedSnapshot(JsonObject Document, Action<CancellationToken>? Complete = null,
-        Func<CancellationToken, JsonObject>? BuildDocument = null, double? OwnerBuildMilliseconds = null);
+        Func<CancellationToken, JsonObject>? BuildDocument = null, double? OwnerBuildMilliseconds = null,
+        MonthlyPlan? Months = null);
 
     public FirebaseSnapshotDelivery(string path, Func<long>? clock = null)
     {
@@ -82,6 +98,10 @@ internal sealed class FirebaseSnapshotDelivery
 
     public long Revision { get { lock (_gate) return _state.Revision; } }
     public bool Pending { get { lock (_gate) return _state.Pending; } }
+    internal string PreviousMonthToCheck(string current)
+    {
+        lock (_gate) return _state.CurrentMonth != current ? _state.CurrentMonth : _state.RolloverMonth;
+    }
 
     public void RecordFinancialBuild(BackgroundFinancialCalculation.Profile profile)
     {
@@ -103,7 +123,7 @@ internal sealed class FirebaseSnapshotDelivery
         }
     }
 
-    public void Request(string scope, long now, bool urgent)
+    public void Request(string scope, long now, bool urgent, bool finalClose = false)
     {
         lock (_gate)
         {
@@ -112,15 +132,17 @@ internal sealed class FirebaseSnapshotDelivery
                 _scopeEpoch++;
                 _state = new State { Scope = scope };
                 _published = null;
+                _scannedHistory = null;
             }
-            if (urgent && _state.Blocked)
+            // A rejected archive must not prevent the next live sale from reaching the phone.
+            if (_state.Blocked && (urgent || _state.ErrorKind == RejectedHistory))
             {
                 _state.Blocked = false;
                 _state.Failures = 0;
             }
             if (!_state.Pending)
                 _state.NextAttemptAt = urgent ? now : now + 2000;
-            else if (urgent && _state.Failures == 0)
+            else if (urgent && (_state.Failures == 0 || finalClose))
                 _state.NextAttemptAt = now;
             _state.Pending = true;
             _generation++;
@@ -166,7 +188,7 @@ internal sealed class FirebaseSnapshotDelivery
             if (!CanAttempt(now)) return false;
             generation = _generation;
             scopeEpoch = _scopeEpoch;
-            previousRevision = _state.Revision;
+            previousRevision = Math.Max(_state.Revision, _state.ReservedRevision);
             previous = _published;
             _state.LastAttemptAt = now;
             _state.BuildMilliseconds = 0;
@@ -220,8 +242,12 @@ internal sealed class FirebaseSnapshotDelivery
                     captured.Complete?.Invoke(token);
                     backgroundMilliseconds = Math.Round(watch.Elapsed.TotalMilliseconds, 3);
                     token.ThrowIfCancellationRequested();
-                    return PreparePatch(previous, snapshot, now, previousRevision);
+                    if (captured.Months is { } months)
+                        FirebaseSnapshotLayout.ValidateCurrent(snapshot, months.CurrentKey);
+                    return PreparePatch(previous, snapshot, now, previousRevision, captured.Months != null);
                 }, token);
+            var plan = captured.Months;
+            bool scan;
             lock (_gate)
             {
                 if (_scopeEpoch != scopeEpoch) return false;
@@ -229,40 +255,128 @@ internal sealed class FirebaseSnapshotDelivery
                 _state.BackgroundBuildThreadId = backgroundThreadId;
                 _state.PrepareMilliseconds = Math.Round(prepareWatch.Elapsed.TotalMilliseconds, 3);
                 _state.PrepareThreadId = prepared.ThreadId;
+                scan = plan?.CaptureMonth != null && (_scannedHistory != plan.Version ||
+                    _state.CurrentMonth != plan.CurrentKey || _state.HistoryPending &&
+                    _state.RejectedMonthDigests.Count == 0);
+                if (scan) _state.HistoryPending = true;
             }
-            bool changed = prepared.HasChanges;
-            long revision = prepared.Revision;
-            if (changed)
+            if (prepared.HasChanges)
+                await SendPartAsync(prepared, plan?.CurrentKey ?? "", null);
+            lock (_gate)
             {
-                lock (_gate)
+                if (_scopeEpoch != scopeEpoch) return false;
+                _published = snapshot;
+            }
+
+            if (scan && plan is { CaptureMonth: not null })
+            {
+                foreach (string key in plan.HistoryKeys)
                 {
-                    _state.PayloadBytes = prepared.Utf8.Length;
-                    Save();
-                }
-                token.ThrowIfCancellationRequested();
-                var sendWatch = Stopwatch.StartNew();
-                try { await send(prepared); }
-                finally
-                {
+                    token.ThrowIfCancellationRequested();
+                    if (string.CompareOrdinal(key, plan.CurrentKey) >= 0 ||
+                        !BusinessCalendarService.TryParseMonthKey(key, out _))
+                        throw new InvalidDataException("Invalid historical month.");
+                    string? acknowledged;
+                    string? rejected;
+                    long prior;
                     lock (_gate)
-                        if (_scopeEpoch == scopeEpoch)
-                            _state.SendMilliseconds = Math.Round(sendWatch.Elapsed.TotalMilliseconds, 3);
+                    {
+                        if (_scopeEpoch != scopeEpoch || generation != _generation) return false;
+                        acknowledged = _state.MonthDigests.GetValueOrDefault(key);
+                        rejected = _state.RejectedMonthDigests.GetValueOrDefault(key);
+                        prior = Math.Max(_state.Revision, _state.ReservedRevision);
+                    }
+                    var month = await plan.CaptureMonth(key);
+                    var part = await Task.Run(() =>
+                    {
+                        var report = month.BuildDocument?.Invoke(token) ?? month.Document;
+                        month.Complete?.Invoke(token);
+                        string digest = FirebaseSnapshotLayout.HistoricalDigest(key, report);
+                        if (digest == acknowledged || digest == rejected)
+                            return (Digest: digest, Data: (PreparedPatch?)null);
+                        var patch = new JsonObject { ["reportsByMonth/" + key] = report };
+                        return (Digest: digest, Data: (PreparedPatch?)EncodePatch(patch, Math.Max(now, _clock()), prior));
+                    }, token);
+                    if (part.Data == null) continue;
+                    try
+                    {
+                        await SendPartAsync(part.Data, key, part.Digest);
+                    }
+                    catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.BadRequest)
+                    {
+                        // Quarantine this exact content, not the whole club or the other months.
+                        lock (_gate)
+                        {
+                            if (_scopeEpoch != scopeEpoch) return false;
+                            _state.RejectedMonthDigests[key] = part.Digest;
+                            Save();
+                        }
+                    }
                 }
             }
             lock (_gate)
             {
                 if (_scopeEpoch != scopeEpoch) return false;
-                _published = snapshot;
-                _state.Revision = revision;
+                if (scan)
+                {
+                    _scannedHistory = plan!.Version;
+                    _state.HistoryPending = _state.RejectedMonthDigests.Count != 0;
+                    if (!_state.HistoryPending) _state.RolloverMonth = "";
+                }
                 long completedAt = Math.Max(now, _clock());
-                if (changed) _state.LastSuccessAt = completedAt;
                 _state.Failures = 0;
-                _state.ErrorKind = "";
-                _state.Pending = generation != _generation;
+                bool rejectedHistory = _state.RejectedMonthDigests.Count != 0;
+                _state.Blocked = rejectedHistory && generation == _generation;
+                _state.ErrorKind = rejectedHistory ? RejectedHistory : "";
+                _state.Pending = generation != _generation || _state.HistoryPending;
                 _state.NextAttemptAt = completedAt + 2000;
                 Save();
+                return !rejectedHistory || plan?.CaptureMonth == null;
             }
-            return true;
+
+            async Task SendPartAsync(PreparedPatch data, string key, string? digest)
+            {
+                token.ThrowIfCancellationRequested();
+                lock (_gate)
+                {
+                    if (_scopeEpoch != scopeEpoch) throw new OperationCanceledException();
+                    // A timeout may hide a committed write. Never trust its old baseline on retry.
+                    _state.SendingMonth = key;
+                    _state.ReservedRevision = data.Revision;
+                    if (digest == null) _published = null;
+                    _state.MonthDigests.Remove(key);
+                    _state.PayloadBytes = data.Utf8.Length;
+                    _state.PayloadSectionBytes = data.SectionBytes;
+                    Save();
+                }
+                var watch = Stopwatch.StartNew();
+                try { await send(data); }
+                finally
+                {
+                    lock (_gate)
+                        if (_scopeEpoch == scopeEpoch)
+                            _state.SendMilliseconds += Math.Round(watch.Elapsed.TotalMilliseconds, 3);
+                }
+                lock (_gate)
+                {
+                    if (_scopeEpoch != scopeEpoch) throw new OperationCanceledException();
+                    _state.Revision = data.Revision;
+                    _state.LastSuccessAt = Math.Max(now, _clock());
+                    _state.RejectedMonthDigests.Remove(key);
+                    if (digest != null) _state.MonthDigests[key] = digest;
+                    else
+                    {
+                        if (_state.CurrentMonth.Length > 0 && string.CompareOrdinal(_state.CurrentMonth, key) < 0)
+                        {
+                            _state.RolloverMonth = _state.CurrentMonth;
+                            _state.HistoryPending = true;
+                        }
+                        _state.CurrentMonth = key;
+                    }
+                    _state.SendingMonth = "";
+                    Save();
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -284,17 +398,23 @@ internal sealed class FirebaseSnapshotDelivery
     }
 
     internal static PreparedPatch PreparePatch(JsonObject? previous, JsonObject next,
-        long now, long previousRevision)
+        long now, long previousRevision, bool monthly = false)
     {
-        JsonObject patch = BuildPatch(previous, next);
+        JsonObject patch = BuildPatch(previous, next, monthly);
+        return EncodePatch(patch, now, previousRevision);
+    }
+
+    private static PreparedPatch EncodePatch(JsonObject patch, long now, long previousRevision)
+    {
         if (patch.Count == 0) return new PreparedPatch(patch, Array.Empty<byte>(), previousRevision,
-            Environment.CurrentManagedThreadId);
+            Environment.CurrentManagedThreadId, new());
         long revision = Math.Max(now, previousRevision + 1);
         patch["updatedAtUnixMs"] = revision;
         patch["updatedAt"] = DateTimeOffset.FromUnixTimeMilliseconds(now)
             .ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
-        return new PreparedPatch(patch, JsonSerializer.SerializeToUtf8Bytes(patch), revision,
-            Environment.CurrentManagedThreadId);
+        byte[] data = JsonSerializer.SerializeToUtf8Bytes(patch);
+        return new PreparedPatch(patch, data, revision, Environment.CurrentManagedThreadId,
+            FirebaseSnapshotLayout.MeasurePatchSections(data));
     }
 
     private static string ErrorKind(Exception ex) => ex switch
@@ -321,21 +441,35 @@ internal sealed class FirebaseSnapshotDelivery
         }
     }
 
-    internal static JsonObject BuildPatch(JsonObject? previous, JsonObject next)
+    internal static JsonObject BuildPatch(JsonObject? previous, JsonObject next, bool monthly = false)
     {
         var patch = new JsonObject();
-        Diff(previous, next, "", patch);
+        Diff(previous, next, "", patch, monthly);
         patch.Remove("updatedAt");
         patch.Remove("updatedAtUnixMs");
         return patch;
     }
 
-    private static void Diff(JsonObject? old, JsonObject next, string prefix, JsonObject patch)
+    private static void Diff(JsonObject? old, JsonObject next, string prefix, JsonObject patch,
+        bool monthly = false)
     {
         foreach (var pair in next)
         {
             string path = prefix + pair.Key;
             JsonNode? before = old?[pair.Key];
+            // A PATCH containing the parent replaces all siblings in RTDB. Only own one month.
+            if (monthly && path == "reportsByMonth" && pair.Value is JsonObject months)
+            {
+                foreach (var (key, report) in months)
+                {
+                    string monthPath = path + "/" + key;
+                    if (before?[key] is JsonObject prior && report is JsonObject updated)
+                        Diff(prior, updated, monthPath + "/", patch);
+                    else
+                        patch[monthPath] = report?.DeepClone();
+                }
+                continue;
+            }
             if (JsonNode.DeepEquals(before, pair.Value)) continue;
             if (before is JsonArray oldDays && pair.Value is JsonArray newDays &&
                 IsPaceDaysPath(path) && PaceDaysEqual(oldDays, newDays)) continue;
@@ -347,7 +481,8 @@ internal sealed class FirebaseSnapshotDelivery
         }
         if (old == null) return;
         foreach (var pair in old)
-            if (!next.ContainsKey(pair.Key)) patch[prefix + pair.Key] = null;
+            if (!next.ContainsKey(pair.Key) && !(monthly && pair.Key == "reportsByMonth"))
+                patch[prefix + pair.Key] = null;
     }
 
     private static bool IsPaceDaysPath(string path)

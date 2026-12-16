@@ -67,9 +67,9 @@ namespace ClubTimerXbox.Services
 
             try
             {
-                var financials = await PrepareFinancialReportsAsync(fullHistory: false);
+                var financials = await PrepareFinancialReportsAsync();
                 var pcIdentity = PcIdentityService.Current;
-                var snapshot = BuildOverviewSnapshot(places, financials.Values.Single().Pace);
+                var snapshot = BuildOverviewSnapshot(places, financials.Pace);
                 long nowUnixMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
                 long revision = NextLiveStateRevision(nowUnixMs);
                 var data = BuildOverviewPayload(
@@ -180,9 +180,9 @@ namespace ClubTimerXbox.Services
 
             try
             {
-                var financials = await PrepareFinancialReportsAsync(fullHistory: false);
+                var financials = await PrepareFinancialReportsAsync();
                 var pcIdentity = PcIdentityService.Current;
-                var snapshot = BuildOverviewSnapshot(places, financials.Values.Single().Pace);
+                var snapshot = BuildOverviewSnapshot(places, financials.Pace);
                 long nowUnixMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
                 long revision = NextLiveStateRevision(nowUnixMs);
 
@@ -282,9 +282,13 @@ namespace ClubTimerXbox.Services
                 await CurrentPublishGate.WaitAsync(token);
                 entered = true;
                 string currentPath = ClubCurrentPath;
-                bool snapshot = await CurrentDelivery.PublishPreparedAsync(
-                    () => BuildSnapshotDocument(places, closed: true),
-                    patch => PatchPreparedAsync(currentPath, patch, TimeSpan.FromSeconds(5), token, true),
+                string installation = PcIdentityService.Current.InstallationId;
+                // A cancelled in-flight archive may have just scheduled backoff. Close has one bounded attempt.
+                CurrentDelivery.Request(PcIdentityService.Current.ClubId + ":" + installation,
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), urgent: true, finalClose: true);
+                bool snapshot = await CurrentDelivery.PublishCapturedAsync(
+                    () => CaptureClosedDocument(places),
+                    patch => PatchPreparedAsync(currentPath, installation, patch, TimeSpan.FromSeconds(5), token, true),
                     DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), token);
                 bool presence = presenceAlreadyPublished || await PushClosedStateAsync(employeeName, token);
                 return snapshot && presence;
@@ -615,10 +619,11 @@ namespace ClubTimerXbox.Services
             {
                 long previousRevision = CurrentDelivery.Revision;
                 string currentPath = ClubCurrentPath;
+                string installation = PcIdentityService.Current.InstallationId;
                 bool published = await CurrentDelivery.PublishCapturedAsync(
                     async () => CaptureSnapshotDocument(places,
-                        await PrepareFinancialReportsAsync(fullHistory: true)),
-                    patch => PatchPreparedAsync(currentPath, patch, TimeSpan.FromSeconds(30)),
+                        await PrepareFinancialReportsAsync(forCurrentSnapshot: true)),
+                    patch => PatchPreparedAsync(currentPath, installation, patch, TimeSpan.FromSeconds(30)),
                     DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NormalPublishLifetime.Token);
                 if (!published) return false;
                 if (CurrentDelivery.Revision == previousRevision) return true;
@@ -635,26 +640,59 @@ namespace ClubTimerXbox.Services
             finally { CurrentPublishGate.Release(); }
         }
 
-        private static JsonObject BuildSnapshotDocument(List<ClubPlace> places, bool closed)
+        private static FirebaseSnapshotDelivery.HistoryVersion HistoryVersion() =>
+            new(FinancialInputRevision.Value, PaymentService.Revision, ActionLogService.Revision,
+                BusinessCalendarService.GetBusinessDate(ClubClock.Current.LocalNow));
+
+        private static FirebaseSnapshotDelivery.CapturedSnapshot CaptureClosedDocument(List<ClubPlace> places)
         {
             object state = BuildCurrentState(places);
             using var measurement = SnapshotBuildMeasurements.Measure("snapshot.serialize-node");
             var document = (JsonObject)JsonSerializer.SerializeToNode(state)!;
-            return closed ? BuildClosedSnapshot(document) : document;
+            string key = document["autoSalary"]!["monthKey"]!.GetValue<string>();
+            return new(BuildClosedSnapshot(document), Months: new(key, HistoryVersion(), [], null));
         }
 
         private static FirebaseSnapshotDelivery.CapturedSnapshot CaptureSnapshotDocument(List<ClubPlace> places,
-            IReadOnlyDictionary<string, MonthFinancialReports> financials)
+            MonthFinancialReports financials)
         {
             var watch = Stopwatch.StartNew();
             var journals = new DetachedEmployeeJournals();
             object state = BuildCurrentState(places, journals, financials);
+            var games = DetachedEmployeeJournals.CaptureGameSource(ActionLogService.GetAllGameSessions(),
+                CashService.Records);
+            var gameVersion = (ActionLogService.Revision, PaymentService.Revision);
+            string key = financials.Salary.MonthKey;
+            var keys = FirebaseSnapshotLayout.HistoryKeys(key, CashService.Records,
+                PaymentService.Records.Select(item => item.CreatedAt)
+                    .Concat(StockPurchaseService.Purchases.Select(item => item.CreatedAt)),
+                CashlessService.Records.Select(item => item.Date),
+                BusinessAccountingService.ClosedPayrollMonthKeys().Concat(EmployeeDebtService.ReportMonthKeys())
+                    .Append(CurrentDelivery.PreviousMonthToCheck(key)));
+            string scope = ClubCurrentPath;
+            string installation = PcIdentityService.Current.InstallationId;
+            var plan = new FirebaseSnapshotDelivery.MonthlyPlan(key, HistoryVersion(), keys, async monthKey =>
+            {
+                if (scope != ClubCurrentPath || installation != PcIdentityService.Current.InstallationId ||
+                    !FirebaseConnectionService.CanSync || _closing ||
+                    BusinessCalendarService.GetBusinessMonthKey(ClubClock.Current.LocalNow) != key)
+                    throw new OperationCanceledException();
+                var month = BusinessCalendarService.GetBusinessMonthByKey(monthKey).StartInclusive;
+                var past = await PrepareFinancialReportsAsync(historyMonth: month);
+                using var portions = OverNormPortionService.BeginCalculation();
+                var detached = new DetachedEmployeeJournals();
+                var report = BuildMonthReport(month, past, detached);
+                if (gameVersion != (ActionLogService.Revision, PaymentService.Revision))
+                    throw new OperationCanceledException("Game journal changed during history capture.");
+                return detached.FreezeOwnedMonth(report, monthKey, games);
+            });
             using (SnapshotBuildMeasurements.Measure("snapshot.capture-journals"))
-                return journals.FreezeOwnedPayload(state) with { OwnerBuildMilliseconds = watch.Elapsed.TotalMilliseconds };
+                return journals.FreezeOwnedPayload(state, games) with
+                    { OwnerBuildMilliseconds = watch.Elapsed.TotalMilliseconds, Months = plan };
         }
 
         private static object BuildCurrentState(List<ClubPlace> places, DetachedEmployeeJournals? journals = null,
-            IReadOnlyDictionary<string, MonthFinancialReports>? preparedFinancials = null)
+            MonthFinancialReports? preparedFinancials = null)
         {
                 using var measurement = SnapshotBuildMeasurements.Measure("snapshot.build-state");
                 using var portions = OverNormPortionService.BeginCalculation();
@@ -844,14 +882,9 @@ namespace ClubTimerXbox.Services
                     cashBalanceSummary.ExpectedCashlessBalance,
                     cashlessMovementMonth
                 );
-                int expectedCashBalanceMonth = CalculateExpectedBalanceWithOpening(
-                    openingCashBalanceMonth,
-                    cashMovementMonth
-                );
-                int expectedCashlessBalanceMonth = CalculateExpectedBalanceWithOpening(
-                    openingCashlessBalanceMonth,
-                    cashlessMovementMonth
-                );
+                // Opening is the remaining spendable carry, not a basis for re-applying expenses.
+                int expectedCashBalanceMonth = cashBalanceSummary.ExpectedCashBalance;
+                int expectedCashlessBalanceMonth = cashBalanceSummary.ExpectedCashlessBalance;
                 int effectiveProgramCashBalanceMonth =
                     programCashBalanceMonth ?? expectedCashBalanceMonth;
                 int effectiveProgramCashlessBalanceMonth =
@@ -1002,7 +1035,11 @@ namespace ClubTimerXbox.Services
 
                 if (preparedFinancials == null) LateOpeningPenaltyService.EnsureTodayNoOpeningRecommendation();
 
-                var reportsByMonth = BuildReportsByMonth(monthStart, journals, out var currentFinancials, preparedFinancials);
+                var currentFinancials = preparedFinancials ?? BuildMonthFinancialReports(monthStart);
+                var reportsByMonth = new Dictionary<string, object>
+                {
+                    [businessMonth.Key] = BuildMonthReport(monthStart, currentFinancials, journals)
+                };
                 var autoSalaryReport = currentFinancials.Salary;
                 var dailyEarningsByEmployee = currentFinancials.DailyEarnings;
                 var financialPace = currentFinancials.Pace;
@@ -1939,10 +1976,10 @@ namespace ClubTimerXbox.Services
             IReadOnlyDictionary<string, List<AutoSalaryDayEarning>> DailyEarnings,
             FinancialPaceMonthSnapshot Pace);
 
-        private sealed record FinancialMonthInput(CapturedSalaryMonth Salary, CapturedPaceMonth Pace);
         private sealed record FinancialMonthResult(SalaryMonthCalculation Salary, CapturedPaceMonth.Calculation Pace);
 
-        private static async Task<IReadOnlyDictionary<string, MonthFinancialReports>> PrepareFinancialReportsAsync(bool fullHistory)
+        private static async Task<MonthFinancialReports> PrepareFinancialReportsAsync(
+            bool forCurrentSnapshot = false, DateTime? historyMonth = null)
         {
             var identity = PcIdentityService.Current;
             string scope = identity.ClubId + ":" + identity.InstallationId;
@@ -1950,44 +1987,34 @@ namespace ClubTimerXbox.Services
             bool ScopeValid() => !_closing && scope ==
                 PcIdentityService.Current.ClubId + ":" + PcIdentityService.Current.InstallationId &&
                 businessDay == BusinessCalendarService.GetBusinessDay(ClubClock.Current.LocalNow).StartInclusive;
-            var results = await FinancialCalculation.RunAsync<List<FinancialMonthResult>>(() =>
+            var result = await FinancialCalculation.RunAsync<FinancialMonthResult>(() =>
             {
                 Application.Current?.Dispatcher.VerifyAccess();
                 using var portions = OverNormPortionService.BeginCalculation();
-                EmployeeDebtService.RecoverClubLoanMovements();
-                StockPurchaseService.RecoverPending();
-                if (fullHistory) LateOpeningPenaltyService.EnsureTodayNoOpeningRecommendation();
-                DateTime month = BusinessCalendarService.GetBusinessMonth(ClubClock.Current.LocalNow).StartInclusive;
-                var months = fullHistory ? GetReportMonthStarts(month).Append(month).Distinct().ToArray() : new[] { month };
-                var inputs = months.Select(date =>
+                if (historyMonth == null)
                 {
-                    var salary = AutoSalaryService.CaptureMonthCalculation(date);
-                    return new FinancialMonthInput(salary, FinancialPaceService.CaptureMonth(date));
-                }).ToArray();
+                    EmployeeDebtService.RecoverClubLoanMovements();
+                    StockPurchaseService.RecoverPending();
+                }
+                if (forCurrentSnapshot) LateOpeningPenaltyService.EnsureTodayNoOpeningRecommendation();
+                DateTime month = historyMonth ?? BusinessCalendarService.GetBusinessMonth(ClubClock.Current.LocalNow).StartInclusive;
+                var salarySource = AutoSalaryService.CaptureMonthCalculation(month);
+                var pace = FinancialPaceService.CaptureMonth(month);
                 return token =>
                 {
-                    var calculated = new List<FinancialMonthResult>();
-                    foreach (var input in inputs)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        var salary = input.Salary.Calculate();
-                        calculated.Add(new(salary, input.Pace.Calculate(salary.DailyEarnings)));
-                    }
-                    return calculated;
+                    token.ThrowIfCancellationRequested();
+                    var salary = salarySource.Calculate();
+                    return new(salary, pace.Calculate(salary.DailyEarnings));
                 };
             }, () => (FinancialInputRevision.Value, ActionLogService.Revision, PaymentService.Revision,
                 BusinessCalendarService.GetBusinessDay(ClubClock.Current.LocalNow).StartInclusive),
                 ScopeValid, calculated =>
                 {
                     Application.Current?.Dispatcher.VerifyAccess();
-                    foreach (var item in calculated)
-                    {
-                        AutoSalaryService.ApplyMonthCalculation(item.Salary);
-                        FinancialPaceService.ApplyMonth(item.Pace);
-                    }
+                    AutoSalaryService.ApplyMonthCalculation(calculated.Salary);
+                    FinancialPaceService.ApplyMonth(calculated.Pace);
                 }, NormalPublishLifetime.Token, CurrentDelivery.RecordFinancialBuild);
-            return results.ToDictionary(item => item.Salary.Report.MonthKey,
-                item => new MonthFinancialReports(item.Salary.Report, item.Salary.DailyEarnings, item.Pace.Snapshot));
+            return new MonthFinancialReports(result.Salary.Report, result.Salary.DailyEarnings, result.Pace.Snapshot);
         }
 
         private static MonthFinancialReports BuildMonthFinancialReports(DateTime month)
@@ -1996,61 +2023,6 @@ namespace ClubTimerXbox.Services
             var calculation = AutoSalaryService.BuildMonthCalculation(month);
             return new MonthFinancialReports(calculation.Report, calculation.DailyEarnings,
                 FinancialPaceService.BuildMonth(month, calculation.Report, calculation.DailyEarnings));
-        }
-
-        private static Dictionary<string, object> BuildReportsByMonth(
-            DateTime currentMonthStart, DetachedEmployeeJournals? journals,
-            out MonthFinancialReports currentFinancials,
-            IReadOnlyDictionary<string, MonthFinancialReports>? prepared = null)
-        {
-            using var measurement = SnapshotBuildMeasurements.Measure("snapshot.history");
-            var monthStarts = GetReportMonthStarts(currentMonthStart);
-
-            string currentMonth = currentMonthStart.ToString("yyyy-MM");
-            var reports = new Dictionary<string, object>();
-            MonthFinancialReports? current = null;
-            foreach (DateTime date in monthStarts)
-            {
-                string key = date.ToString("yyyy-MM");
-                reports.Add(key, BuildMonthReport(date, out var financials, journals, prepared));
-                if (key == currentMonth) current = financials;
-            }
-            currentFinancials = current ?? (prepared == null ? BuildMonthFinancialReports(currentMonthStart)
-                : prepared[currentMonth]);
-            return reports;
-        }
-
-        private static DateTime[] GetReportMonthStarts(DateTime currentMonthStart)
-        {
-            var monthStarts = new HashSet<DateTime>();
-
-            void AddMonth(DateTime date)
-            {
-                monthStarts.Add(BusinessCalendarService.GetBusinessMonthByAnchor(date).StartInclusive);
-            }
-
-            AddMonth(currentMonthStart);
-
-            foreach (var record in CashService.Records)
-            {
-                AddMonth(record.CreatedAt);
-
-                if (DateTime.TryParse($"{record.SalaryMonthKey}-01", out DateTime salaryMonth))
-                    AddMonth(salaryMonth);
-
-                if (DateTime.TryParse($"{record.AccountingMonthKey}-01", out DateTime accountingMonth))
-                    AddMonth(accountingMonth);
-            }
-
-            foreach (var record in PaymentService.Records)
-                AddMonth(record.CreatedAt);
-
-            foreach (var record in CashlessService.Records)
-                AddMonth(record.Date);
-
-            foreach (var purchase in StockPurchaseService.Purchases)
-                AddMonth(purchase.CreatedAt);
-            return monthStarts.OrderByDescending(date => date).Take(18).ToArray();
         }
 
         private static object BuildAutoSalaryPayload(AutoSalaryReport report)
@@ -2595,13 +2567,6 @@ namespace ClubTimerXbox.Services
             return Math.Max(0, endBalance - positiveMovement);
         }
 
-        private static int CalculateExpectedBalanceWithOpening(
-            int openingBalance,
-            int movementAmount)
-        {
-            return Math.Max(0, openingBalance + movementAmount);
-        }
-
         private static int CalculateOwnerAvailableBalance(
             int? actualBalance,
             int expectedBalance,
@@ -2806,8 +2771,7 @@ namespace ClubTimerXbox.Services
         }
 
         private static object BuildMonthReport(DateTime monthStart,
-            out MonthFinancialReports financials, DetachedEmployeeJournals? journals,
-            IReadOnlyDictionary<string, MonthFinancialReports>? prepared = null)
+            MonthFinancialReports financials, DetachedEmployeeJournals? journals)
         {
             var businessMonth = BusinessCalendarService.GetBusinessMonthByAnchor(monthStart);
             monthStart = businessMonth.StartInclusive;
@@ -2848,7 +2812,8 @@ namespace ClubTimerXbox.Services
             int salaryCashless = salaryRecords
                 .Where(record => record.PaymentMethod == "Безнал")
                 .Sum(record => record.Amount);
-            financials = prepared == null ? BuildMonthFinancialReports(monthStart) : prepared[businessMonth.Key];
+            if (financials.Salary.MonthKey != businessMonth.Key || financials.Pace.MonthKey != businessMonth.Key)
+                throw new InvalidOperationException("Financial report period changed during capture.");
             var salaryReport = financials.Salary;
             var dailyEarningsByEmployee = financials.DailyEarnings;
             var financialPace = financials.Pace;
@@ -2901,14 +2866,8 @@ namespace ClubTimerXbox.Services
                 cashBalanceSummary.ExpectedCashlessBalance,
                 cashlessMovement
             );
-            int expectedCashBalance = CalculateExpectedBalanceWithOpening(
-                openingCashBalance,
-                cashMovement
-            );
-            int expectedCashlessBalance = CalculateExpectedBalanceWithOpening(
-                openingCashlessBalance,
-                cashlessMovement
-            );
+            int expectedCashBalance = cashBalanceSummary.ExpectedCashBalance;
+            int expectedCashlessBalance = cashBalanceSummary.ExpectedCashlessBalance;
             int effectiveProgramCashBalance =
                 programCashBalance ?? expectedCashBalance;
             int effectiveProgramCashlessBalance =
@@ -6056,10 +6015,13 @@ namespace ClubTimerXbox.Services
             => SendPatchAsync(path, () => new StringContent(JsonSerializer.Serialize(data),
                 Encoding.UTF8, "application/json"), timeout, cancellationToken, duringClose);
 
-        private static Task PatchPreparedAsync(string path, FirebaseSnapshotDelivery.PreparedPatch data,
+        private static Task PatchPreparedAsync(string path, string installation, FirebaseSnapshotDelivery.PreparedPatch data,
             TimeSpan? timeout = null, CancellationToken cancellationToken = default, bool duringClose = false)
             => SendPatchAsync(path, () =>
             {
+                if (path != ClubCurrentPath || installation != PcIdentityService.Current.InstallationId ||
+                    !FirebaseConnectionService.CanSync)
+                    throw new OperationCanceledException("Snapshot binding changed.");
                 var content = new ByteArrayContent(data.Utf8);
                 content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json")
                     { CharSet = "utf-8" };
